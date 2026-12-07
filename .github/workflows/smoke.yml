@@ -15,7 +15,8 @@ name: Smoke
 #   SQLEYE_E2E_TOOLS: Database Tools / sqlite3 are downloaded into a temp folder, never the real app-data root.
 #   Each test gets one PASS/FAIL line in the job summary; the job fails if any test failed.
 # Also runs from the public releases repo, checking the private source out with SOURCE_TOKEN (free minutes).
-# Needs the RELEASES_TOKEN secret (read access to the public releases repo; same one release.yml uses).
+# Private repo: needs the RELEASES_TOKEN secret (read access to the public releases repo; to see a DRAFT release it
+# needs write). Public repo: the repo's own GITHUB_TOKEN is used instead (contents: write, so drafts are visible).
 
 on:
   workflow_dispatch:
@@ -26,11 +27,15 @@ on:
         type: string
 
 permissions:
-  contents: read
+  # Listing a draft release needs push access; in the public repo the installer job reads releases with
+  # GITHUB_TOKEN, so it needs write. Nothing in this workflow writes.
+  contents: write
 
 env:
   CARGO_TERM_COLOR: always
   RELEASES_SLUG: ${{ github.repository_owner }}/${{ vars.RELEASES_REPO || 'sqleye' }}
+  # True when this run lives in the releases repo itself (the public one).
+  IN_RELEASES_REPO: ${{ github.repository == format('{0}/{1}', github.repository_owner, vars.RELEASES_REPO || 'sqleye') }}
 
 jobs:
   installer:
@@ -49,6 +54,7 @@ jobs:
           - { label: macOS Apple Silicon, os: macos-15 }
     steps:
       - name: Require RELEASES_TOKEN
+        if: env.IN_RELEASES_REPO != 'true'
         shell: bash
         env:
           RELEASES_TOKEN_S: ${{ secrets.RELEASES_TOKEN }}
@@ -69,7 +75,7 @@ jobs:
       - name: Install, launch, assert
         shell: bash
         env:
-          GH_TOKEN: ${{ secrets.RELEASES_TOKEN }}
+          GH_TOKEN: ${{ env.IN_RELEASES_REPO == 'true' && github.token || secrets.RELEASES_TOKEN }}
           TAG: ${{ inputs.tag }}
         run: scripts/smoke-installer "$TAG" "$RUNNER_TEMP/smoke"
 
