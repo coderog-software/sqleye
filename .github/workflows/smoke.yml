@@ -1,0 +1,192 @@
+name: Smoke
+
+# Manual only. Installs a RELEASED build (draft is fine) on every OS and runs the real-server engine tests.
+#   gh workflow run smoke.yml -f tag=v0.1.0-rc.4
+# Job "installer": download the tag's installer from the public releases repo, install silently, launch 30 s,
+#   assert alive / no crash report (macOS: also no Homebrew-linked libraries), quit.
+# Job "engines": build from source and run, on every OS, `cargo test --workspace` (unit tests; on Windows this
+#   exercises the free-space and Recycle Bin code), then the ignored real-server tests by explicit exact name (never
+#   the `e2e` filter: that also matches dev_seed, which writes to the real app-data dir) for the engines that have
+#   builds on that OS (crates/sqleye-engines/catalog.json) plus SQLite, always in temporary directories:
+#     - per-engine server tests (e2e::*, e2e_mongodb, e2e_valkey);
+#     - import (app crate, e2e_import::e2e_import_<engine>);
+#     - export, sources, MongoDB tools and the sqlite3 shell (engines crate).
+#   SQLEYE_E2E_REQUIRE=1: a test that would skip (engine or tool missing) fails instead, so a green run tested it.
+#   SQLEYE_E2E_TOOLS: Database Tools / sqlite3 are downloaded into a temp folder, never the real app-data root.
+#   Each test gets one PASS/FAIL line in the job summary; the job fails if any test failed.
+# Also runs from the public releases repo, checking the private source out with SOURCE_TOKEN (free minutes).
+# Needs the RELEASES_TOKEN secret (read access to the public releases repo; same one release.yml uses).
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to smoke-test (e.g. v0.1.0-rc.4); must exist in the releases repo (draft is fine)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RELEASES_SLUG: ${{ github.repository_owner }}/${{ vars.RELEASES_REPO || 'sqleye' }}
+
+jobs:
+  installer:
+    name: installer (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { label: Windows x64,         os: windows-latest }
+          - { label: Ubuntu 22.04,        os: ubuntu-22.04 }
+          - { label: Ubuntu 24.04,        os: ubuntu-24.04 }
+          # macos-13 was retired by GitHub (Dec 2025); macos-15-intel is its Intel replacement.
+          - { label: macOS Intel,         os: macos-15-intel }
+          - { label: macOS Apple Silicon, os: macos-15 }
+    steps:
+      - name: Require RELEASES_TOKEN
+        shell: bash
+        env:
+          RELEASES_TOKEN_S: ${{ secrets.RELEASES_TOKEN }}
+        run: |
+          if [ -z "$RELEASES_TOKEN_S" ]; then
+            echo "::error::Secret RELEASES_TOKEN is not set."
+            exit 1
+          fi
+
+      - uses: actions/checkout@v7
+        with:
+          # In the private repo both fall back to this repo and the built-in token. The same file also runs from the
+          # public releases repo (free Actions minutes): set variable SOURCE_REPO there to <owner>/sqleye-app and
+          # secret SOURCE_TOKEN to a read-only token for it (see docs/RELEASING.md).
+          repository: ${{ vars.SOURCE_REPO || github.repository }}
+          token: ${{ secrets.SOURCE_TOKEN || github.token }}
+
+      - name: Install, launch, assert
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.RELEASES_TOKEN }}
+          TAG: ${{ inputs.tag }}
+        run: scripts/smoke-installer "$TAG" "$RUNNER_TEMP/smoke"
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: installer-logs-${{ matrix.os }}
+          path: ${{ runner.temp }}/smoke/*.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  engines:
+    name: engines (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        # `engines` = tests with a catalogue build for this OS/arch (catalog.json). Valkey has Linux builds only;
+        # MariaDB Linux x86_64 and Windows x64 only; MongoDB has no Linux arm64 build (n/a on these runners).
+        include:
+          - { label: Windows x64,         os: windows-latest,   engines: 'postgres mysql mariadb mongodb' }
+          - { label: Ubuntu 22.04,        os: ubuntu-22.04,     engines: 'postgres mysql mariadb mongodb valkey' }
+          - { label: Ubuntu 24.04,        os: ubuntu-24.04,     engines: 'postgres mysql mariadb mongodb valkey' }
+          - { label: macOS Intel,         os: macos-15-intel,   engines: 'postgres mysql mongodb' }
+          - { label: macOS Apple Silicon, os: macos-15,         engines: 'postgres mysql mongodb' }
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # In the private repo both fall back to this repo and the built-in token. The same file also runs from the
+          # public releases repo (free Actions minutes): set variable SOURCE_REPO there to <owner>/sqleye-app and
+          # secret SOURCE_TOKEN to a read-only token for it (see docs/RELEASING.md).
+          repository: ${{ vars.SOURCE_REPO || github.repository }}
+          token: ${{ secrets.SOURCE_TOKEN || github.token }}
+
+      - name: Linux system dependencies (Tauri 2 build + engine runtime libs)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev \
+            libayatana-appindicator3-dev librsvg2-dev patchelf libnuma1 libncurses6 sqlite3
+          # sqlite3: on Ubuntu 22.04 (glibc 2.35) SQLEye cannot run sqlite.org's download (needs glibc 2.38) and
+          # uses the system's, so that row exercises the fallback; 24.04 still uses the download.
+          # libaio is named libaio1 on 22.04 and libaio1t64 on 24.04 (MySQL/MariaDB need it).
+          sudo apt-get install -y --no-install-recommends libaio1t64 || sudo apt-get install -y --no-install-recommends libaio1
+
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 12
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install JS dependencies and build UI
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm -C ui build
+
+      - name: Unit tests (whole workspace)
+        run: cargo test --workspace
+
+      - name: Real-server engine, import, export and sources tests (temporary directories)
+        shell: bash
+        env:
+          ENGINES: ${{ matrix.engines }}
+          # A skipping e2e test (engine/tool missing) fails; tools go to a temp folder, not the real app-data root.
+          SQLEYE_E2E_REQUIRE: '1'
+        run: |
+          # Everything the tests write goes under RUNNER_TEMP: never the real app-data directory.
+          export SQLEYE_E2E_DIR="$RUNNER_TEMP/sqleye-e2e"
+          export SQLEYE_E2E_ENGINES="$RUNNER_TEMP/sqleye-e2e-engines"
+          export SQLEYE_E2E_TOOLS="$RUNNER_TEMP/sqleye-e2e-tools"
+          mkdir -p "$SQLEYE_E2E_DIR" "$SQLEYE_E2E_ENGINES" "$SQLEYE_E2E_TOOLS"
+          echo "### Engine tests: ${{ matrix.label }}" >> "$GITHUB_STEP_SUMMARY"
+          # Build once (not under the test timer), then run each test by exact name.
+          cargo test -p sqleye --lib --no-run
+          cargo test -p sqleye-engines --lib --no-run
+          failed=0
+          run_test() { # crate test-name label
+            echo "::group::$3 ($1 $2)"
+            if cargo test -p "$1" --lib "$2" -- --exact --ignored --nocapture --test-threads=1; then
+              echo "- **PASS** $3 (\`$1\` \`$2\`)" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "- **FAIL** $3 (\`$1\` \`$2\`)" >> "$GITHUB_STEP_SUMMARY"
+              failed=1
+            fi
+            echo "::endgroup::"
+          }
+          # 1. Per-engine server tests; they download the engines into SQLEYE_E2E_ENGINES.
+          for e in $ENGINES; do
+            case "$e" in
+              postgres) t=e2e::e2e_postgres ;;
+              mysql)    t=e2e::e2e_mysql ;;
+              mariadb)  t=e2e::e2e_mariadb ;;
+              mongodb)  t=e2e_mongodb::e2e_mongodb ;;
+              valkey)   t=e2e_valkey::e2e_valkey ;;
+              *) echo "unknown engine $e"; exit 1 ;;
+            esac
+            run_test sqleye "$t" "$e"
+          done
+          # 2. Import through the app (app crate). MongoDB first: it also downloads the Database Tools that the
+          #    engines-crate MongoDB tests below use.
+          for e in $ENGINES; do run_test sqleye "e2e_import::e2e_import_$e" "import $e"; done
+          # 3. Export (engines crate), SQLite included.
+          for e in $ENGINES sqlite; do run_test sqleye-engines "e2e_export::e2e_export_$e" "export $e"; done
+          # 4. Tools and sources (engines crate).
+          case " $ENGINES " in *" mongodb "*) run_test sqleye-engines e2e_import::e2e_import_mongodb_tools "import mongodb tools" ;; esac
+          run_test sqleye-engines e2e_import::e2e_import_sqlite3_shell "import sqlite3 shell"
+          for e in postgres mysql mongodb; do
+            case " $ENGINES " in *" $e "*) run_test sqleye-engines "e2e_sources::e2e_sources_${e}_instance_copy_and_remote_pull" "sources $e" ;; esac
+          done
+          exit $failed
