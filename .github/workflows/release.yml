@@ -1,0 +1,208 @@
+name: Release
+
+# Push a tag like v0.1.0 to the PRIVATE source repo (see docs/RELEASING.md). Builds installers on
+# all three OSes and creates a DRAFT GitHub Release in the PUBLIC releases repo
+# (<owner>/${{ vars.RELEASES_REPO || 'sqleye' }}) with the artefacts and latest.json (for the
+# auto-updater). Needs the secret RELEASES_TOKEN (fine-grained PAT, Contents read/write on that repo only).
+# Signing/notarisation/updater signing are all optional: with no secrets configured the
+# build still succeeds and produces unsigned installers.
+#
+# The same file also runs from the PUBLIC releases repo (free Actions minutes; docs/RELEASING.md): there it is
+# started by hand (Run workflow, tag input), checks the private source out at that tag with SOURCE_TOKEN
+# (vars.SOURCE_REPO = <owner>/sqleye-app) and writes the release with the repo's own GITHUB_TOKEN. A tag push in
+# the public repo (publishing a draft creates one) never builds there.
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag to release, e.g. v0.1.0 (must exist in the source repo and match tauri.conf.json)
+        required: true
+        type: string
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+permissions:
+  # Private repo: checkout only (releases are written with RELEASES_TOKEN). Public repo: the release is created
+  # in this same repo with GITHUB_TOKEN, which needs write.
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  TAG: ${{ inputs.tag || github.ref_name }}
+  # True when this run lives in the releases repo itself (the public one).
+  IN_RELEASES_REPO: ${{ github.repository == format('{0}/{1}', github.repository_owner, vars.RELEASES_REPO || 'sqleye') }}
+
+jobs:
+  build:
+    name: build (${{ matrix.name }})
+    # Public repo: only a manual run builds (not the tag a published release creates). Private repo: a tag push.
+    if: github.event_name == 'workflow_dispatch' || vars.SOURCE_REPO == ''
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS universal
+            os: macos-latest
+            args: --target universal-apple-darwin
+          - name: Windows x64
+            os: windows-latest
+            args: ''
+          - name: Linux x64
+            os: ubuntu-22.04
+            args: ''
+    env:
+      # All optional. Empty/missing => that feature is skipped.
+      TAURI_SIGNING_PRIVATE_KEY_S: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD_S: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+      APPLE_CERTIFICATE_S: ${{ secrets.APPLE_CERTIFICATE }}
+      APPLE_CERTIFICATE_PASSWORD_S: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+      APPLE_SIGNING_IDENTITY_S: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+      APPLE_ID_S: ${{ secrets.APPLE_ID }}
+      APPLE_PASSWORD_S: ${{ secrets.APPLE_PASSWORD }}
+      APPLE_TEAM_ID_S: ${{ secrets.APPLE_TEAM_ID }}
+      WINDOWS_CERTIFICATE_S: ${{ secrets.WINDOWS_CERTIFICATE }}
+      WINDOWS_CERTIFICATE_PASSWORD_S: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+    steps:
+      - name: Require RELEASES_TOKEN
+        if: env.IN_RELEASES_REPO != 'true'
+        shell: bash
+        env:
+          RELEASES_TOKEN_S: ${{ secrets.RELEASES_TOKEN }}
+        run: |
+          if [ -z "$RELEASES_TOKEN_S" ]; then
+            echo "::error::Secret RELEASES_TOKEN is not set. Create a fine-grained PAT with Contents read/write on the public releases repo and add it as a repository secret (see docs/RELEASING.md)."
+            exit 1
+          fi
+
+      - uses: actions/checkout@v7
+        with:
+          # Private repo: this repo at the pushed tag. Public repo: the private source at the given tag.
+          repository: ${{ vars.SOURCE_REPO || github.repository }}
+          token: ${{ secrets.SOURCE_TOKEN || github.token }}
+          ref: refs/tags/${{ env.TAG }}
+
+      - name: Check tag matches app version
+        shell: bash
+        run: |
+          version=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          if [ "v$version" != "$TAG" ]; then
+            echo "::error::Tag $TAG does not match tauri.conf.json version $version. Run scripts/bump-version first."
+            exit 1
+          fi
+
+      - name: Linux system dependencies (Tauri 2)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev \
+            libayatana-appindicator3-dev librsvg2-dev patchelf
+
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 12
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ runner.os == 'macOS' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install JS dependencies
+        run: pnpm install --frozen-lockfile
+
+      # tauri-action's universal build looks for binaries/sqleye-mcp-universal-apple-darwin, but build.rs only
+      # stages one file per target triple. Build both slices and lipo them together first.
+      - name: Build universal sqleye-mcp sidecar (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: scripts/build-universal-sidecar
+
+      - name: Import Windows code-signing certificate (optional)
+        id: wincert
+        if: runner.os == 'Windows' && env.WINDOWS_CERTIFICATE_S != ''
+        shell: pwsh
+        run: |
+          $pfx = Join-Path $env:RUNNER_TEMP 'sign.pfx'
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE_S))
+          $pwd = ConvertTo-SecureString -String $env:WINDOWS_CERTIFICATE_PASSWORD_S -AsPlainText -Force
+          $cert = Import-PfxCertificate -FilePath $pfx -CertStoreLocation Cert:\CurrentUser\My -Password $pwd
+          Remove-Item $pfx
+          $conf = Join-Path $env:RUNNER_TEMP 'win-sign.conf.json'
+          @{ bundle = @{ windows = @{ certificateThumbprint = $cert.Thumbprint; digestAlgorithm = 'sha256'; timestampUrl = 'http://timestamp.digicert.com' } } } | ConvertTo-Json -Depth 5 | Set-Content $conf
+          "conf=$($conf -replace '\\','/')" >> $env:GITHUB_OUTPUT
+
+      - name: Prepare optional signing and updater config
+        id: prep
+        shell: bash
+        run: |
+          args="${{ matrix.args }}"
+          export_var() { # export_var NAME  (value taken from NAME_S, only if non-empty)
+            local src="${1}_S" val
+            val="${!src}"
+            if [ -n "$val" ]; then
+              { echo "$1<<__SQLEYE_EOF__"; printf '%s\n' "$val"; echo "__SQLEYE_EOF__"; } >> "$GITHUB_ENV"
+              return 0
+            fi
+            return 1
+          }
+
+          # Updater signing: needed for updater artefacts (.sig files) and latest.json.
+          if export_var TAURI_SIGNING_PRIVATE_KEY; then
+            export_var TAURI_SIGNING_PRIVATE_KEY_PASSWORD || true
+            args="$args --config .github/tauri.release.conf.json"
+          else
+            echo "::warning::TAURI_SIGNING_PRIVATE_KEY not set: building without updater artefacts (no latest.json, in-app update disabled for this release)."
+          fi
+
+          # macOS signing + notarisation (all or nothing).
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            if [ -n "$APPLE_CERTIFICATE_S" ] && [ -n "$APPLE_SIGNING_IDENTITY_S" ]; then
+              for v in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY; do export_var $v || true; done
+              if [ -n "$APPLE_ID_S" ] && [ -n "$APPLE_PASSWORD_S" ] && [ -n "$APPLE_TEAM_ID_S" ]; then
+                for v in APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do export_var $v || true; done
+              else
+                echo "::warning::Apple ID secrets missing: app will be signed but NOT notarised."
+              fi
+            else
+              echo "::warning::Apple signing secrets not set: macOS build will be unsigned (users must right-click > Open)."
+            fi
+          fi
+
+          # Windows signing (certificate imported in the previous step).
+          if [ -n "${{ steps.wincert.outputs.conf }}" ]; then
+            args="$args --config ${{ steps.wincert.outputs.conf }}"
+          elif [ "$RUNNER_OS" = "Windows" ]; then
+            echo "::warning::WINDOWS_CERTIFICATE not set: Windows installer will be unsigned (SmartScreen warning)."
+          fi
+
+          echo "args=$args" >> "$GITHUB_OUTPUT"
+
+      - uses: tauri-apps/tauri-action@v1
+        env:
+          GITHUB_TOKEN: ${{ env.IN_RELEASES_REPO == 'true' && github.token || secrets.RELEASES_TOKEN }}
+        with:
+          owner: ${{ github.repository_owner }}
+          repo: ${{ vars.RELEASES_REPO || 'sqleye' }}
+          # The tag is created in the releases repo (which has no copy of this commit), so target its branch.
+          releaseCommitish: main
+          tagName: ${{ env.TAG }}
+          releaseName: SQLEye ${{ env.TAG }}
+          releaseBody: |
+            Installers are attached below. Unsigned builds show an OS warning on first launch
+            (macOS: right-click > Open; Windows: More info > Run anyway).
+          releaseDraft: true
+          prerelease: ${{ contains(env.TAG, '-') }}
+          args: ${{ steps.prep.outputs.args }}
